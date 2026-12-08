@@ -264,7 +264,7 @@ public class TestController {
         StringBuilder sb = new StringBuilder(SYSTEM_PROMPT);
         // 技能包（src/main/resources/skills 内置 + 外部 skills-data 目录）注入；
         // 未启用任何技能或关闭 app.skills.auto-inject 时为空串，不影响原有行为。
-        SkillAssembler.ActiveSkillGuide skillGuide = skillAssembler.assembleActiveGuide();
+        SkillAssembler.ActiveSkillGuide skillGuide = skillAssembler.assembleActiveGuide(userInput);
         tagActiveSkills(skillGuide);
         sb.append(skillGuide.prompt());
         // 获取用户的用户记忆
@@ -302,19 +302,9 @@ public class TestController {
         for (int i = 0; i < attachments.size(); i++) {
             AttachmentViews.PromptAttachment attachment = attachments.get(i);
             sb.append("\n--- 附件 ").append(i + 1).append('/').append(attachments.size())
-              .append('：').append(attachment.name())
-              .append("（原文 ").append(attachment.charCount()).append(" 字符");
-            if (attachment.truncated()) {
-                sb.append("，超出上限已截断");
-            }
-            sb.append("）---\n");
-            if (attachment.content().isEmpty()) {
-                sb.append("（因总字数上限，本轮未注入该附件正文）\n");
-            }
-            else {
-                sb.append(attachment.content());
-            }
-            sb.append("\n--- 附件结束 ---\n");
+              .append('：').append(attachment.name()).append(" ---\n")
+              .append(attachment.content())
+              .append("\n--- 附件结束 ---\n");
         }
         return sb.toString();
     }

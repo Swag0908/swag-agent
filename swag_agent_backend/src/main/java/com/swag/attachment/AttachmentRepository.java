@@ -16,7 +16,7 @@ import java.util.List;
  * 聊天附件的 JDBC 访问（MySQL）。
  * <p>
  * 与 {@code ChatHistoryRepository} 一样，不依赖 Flyway 迁移文件，启动时幂等建表；
- * 正文存 {@code MEDIUMTEXT}（服务层已限制字符数），因此不额外写服务器磁盘，
+ * 正文存 {@code MEDIUMTEXT}（服务层已限制原始文件大小），因此不额外写服务器磁盘，
  * 部署迁移时也不需要同步附件目录。
  */
 @Repository
@@ -59,27 +59,26 @@ public class AttachmentRepository {
                 """);
     }
 
-    public AttachmentDO insert(Long userId, String name, long sizeBytes, String content,
-                               int charCount, boolean truncated, LocalDateTime now) {
+    public AttachmentDO insert(Long userId, String name, long sizeBytes, String content, LocalDateTime now) {
+        int charCount = content.length();
         KeyHolder keyHolder = new GeneratedKeyHolder();
         jdbc.update("""
                         INSERT INTO chat_attachment
-                            (user_id, name, size_bytes, char_count, truncated, content, created_at)
+                            (user_id, name, size_bytes, char_count, content, created_at)
                         VALUES
-                            (:userId, :name, :sizeBytes, :charCount, :truncated, :content, :now)
+                            (:userId, :name, :sizeBytes, :charCount, :content, :now)
                         """,
                 new MapSqlParameterSource()
                         .addValue("userId", userId)
                         .addValue("name", name)
                         .addValue("sizeBytes", sizeBytes)
                         .addValue("charCount", charCount)
-                        .addValue("truncated", truncated)
                         .addValue("content", content)
                         .addValue("now", Timestamp.valueOf(now)),
                 keyHolder,
                 new String[]{"id"});
         return new AttachmentDO(keyHolder.getKey().longValue(), userId, name, sizeBytes,
-                charCount, truncated, content, now);
+                charCount, false, content, now);
     }
 
     /** 按 id 批量查询，同时限定 user_id，避免拿到别人的附件。 */

@@ -16,8 +16,7 @@ import java.util.Set;
  *   <li>只接收白名单扩展名，避免把 PDF、图片、压缩包等二进制内容当文本塞给模型；</li>
  *   <li>先按 UTF-8 严格解码，失败再尝试 GB18030（兼容 Windows/中文旧文件）；</li>
  *   <li>文件里的 NUL 字节视为二进制；</li>
- *   <li>隐藏文件、密钥证书类文件直接拒绝，避免误传敏感内容；</li>
- *   <li>超长正文按字符截断，并返回原始字符数，让前端能提示“已截断”。</li>
+ *   <li>隐藏文件、密钥证书类文件直接拒绝，避免误传敏感内容。</li>
  * </ul>
  */
 final class AttachmentTextExtractor {
@@ -61,14 +60,10 @@ final class AttachmentTextExtractor {
     }
 
     /** 提取结果；{@code ok()} 为 false 时 {@code error} 是给前端看的中文原因。 */
-    record Extraction(String content, int charCount, boolean truncated, String error) {
-
-        static Extraction ok(String content, int charCount, boolean truncated) {
-            return new Extraction(content, charCount, truncated, null);
-        }
+    record Extraction(String content, String error) {
 
         static Extraction invalid(String error) {
-            return new Extraction(null, 0, false, error);
+            return new Extraction(null, error);
         }
 
         boolean ok() {
@@ -81,14 +76,10 @@ final class AttachmentTextExtractor {
      *
      * @param fileName 展示名（允许 {@code docs/a.md} 这种相对路径）
      * @param bytes    原始字节
-     * @param maxChars 本次允许注入的最大字符数（还应叠加总预算）
      */
-    static Extraction extract(String fileName, byte[] bytes, int maxChars) {
+    static Extraction extract(String fileName, byte[] bytes) {
         if (bytes == null || bytes.length == 0) {
             return Extraction.invalid("文件为空");
-        }
-        if (maxChars <= 0) {
-            return Extraction.invalid("本次上传的附件总字数已达到上限");
         }
         String baseName = baseName(fileName);
         if (baseName.isEmpty()) {
@@ -124,10 +115,7 @@ final class AttachmentTextExtractor {
             return Extraction.invalid("文件没有可读取的文本内容：" + fileName);
         }
 
-        int charCount = text.length();
-        boolean truncated = charCount > maxChars;
-        String content = truncated ? safePrefix(text, maxChars) : text;
-        return Extraction.ok(content, charCount, truncated);
+        return new Extraction(text, null);
     }
 
     /**
@@ -247,14 +235,4 @@ final class AttachmentTextExtractor {
         return null;
     }
 
-    /** 按 UTF-16 长度截断，避免把 emoji 的代理对切成半个字符。 */
-    private static String safePrefix(String text, int maxChars) {
-        int cut = Math.min(maxChars, text.length());
-        if (cut > 0 && cut < text.length()
-                && Character.isHighSurrogate(text.charAt(cut - 1))
-                && Character.isLowSurrogate(text.charAt(cut))) {
-            cut--;
-        }
-        return text.substring(0, cut);
-    }
 }

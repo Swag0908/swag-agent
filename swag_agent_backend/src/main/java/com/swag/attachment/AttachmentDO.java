@@ -7,8 +7,8 @@ import java.time.LocalDateTime;
  *
  * @param name        展示用文件名（文件夹上传时保留相对路径，如 {@code docs/api.md}）
  * @param sizeBytes   原始文件字节数
- * @param charCount   原始文本字符数（截断前，供前端提示“已截断”）
- * @param truncated   入库正文是否因为上限被截断
+ * @param charCount   原始文本字符数，作为附件元数据
+ * @param truncated   旧版本保存过不完整正文的标记
  * @param content     实际注入模型的文本正文
  * @param createdAt   上传时间，用于过期清理
  */

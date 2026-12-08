@@ -23,6 +23,6 @@ public final class AttachmentViews {
     }
 
     /** 注入系统提示词的一段附件正文。 */
-    public record PromptAttachment(String name, String content, int charCount, boolean truncated) {
+    public record PromptAttachment(String name, String content) {
     }
 }

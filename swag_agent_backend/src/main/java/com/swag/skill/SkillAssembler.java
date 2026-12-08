@@ -2,7 +2,11 @@ package com.swag.skill;
 
 import org.springframework.stereotype.Component;
 
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * 技能注入器：把启用中的技能正文拼成一段可追加到 system prompt 的文本。
@@ -12,6 +16,13 @@ import java.util.List;
  */
 @Component
 public class SkillAssembler {
+
+    private static final Pattern MENTION = Pattern.compile(
+            "(?<![a-z0-9._%+@＠-])[@＠]([a-z0-9-]+)(?![a-z0-9_@＠-])", Pattern.CASE_INSENSITIVE);
+
+    /** 聊天输入框可见的技能信息。 */
+    public record SkillSummary(String name, String description) {
+    }
 
     /** 已注入的提示词与其来源名称；链路追踪只使用名称，绝不记录 Skill 正文。 */
     public record ActiveSkillGuide(String prompt, List<String> names) {
@@ -36,18 +47,34 @@ public class SkillAssembler {
         this.properties = properties;
     }
 
+    public List<SkillSummary> availableSkills() {
+        return availableManifests().stream()
+                .map(skill -> new SkillSummary(skill.name(), skill.description()))
+                .toList();
+    }
+
     /**
      * 生成技能注入文本；未启用任何技能、或配置关闭注入时返回空串，调用方可无条件拼接。
      */
     public ActiveSkillGuide assembleActiveGuide() {
-        if (!properties.isAutoInject()) {
-            return new ActiveSkillGuide("", List.of());
-        }
-        List<SkillManifest> skills = skillRegistry.enabled();
+        return assembleActiveGuide("");
+    }
+
+    /** 识别本轮的 @技能选择，按提及顺序加载选中的启用技能。 */
+    public ActiveSkillGuide assembleActiveGuide(String userInput) {
+        List<SkillManifest> skills = availableManifests();
         if (skills.isEmpty()) {
             return new ActiveSkillGuide("", List.of());
         }
+        List<SkillManifest> selected = selectMentioned(userInput, skills);
+        if (!selected.isEmpty()) {
+            skills = selected;
+        }
+
         StringBuilder sb = new StringBuilder("\n\n").append(HEADER).append('\n');
+        if (!selected.isEmpty()) {
+            sb.append("用户已为本轮明确选择下列技能；按其中与当前任务相关的指南处理。\n");
+        }
         for (SkillManifest skill : skills) {
             sb.append("\n## ").append(skill.name());
             if (!skill.description().isBlank()) {
@@ -56,6 +83,20 @@ public class SkillAssembler {
             sb.append('\n').append(truncate(skill.body(), properties.getMaxBodyChars())).append('\n');
         }
         return new ActiveSkillGuide(sb.toString(), skills.stream().map(SkillManifest::name).toList());
+    }
+
+    private List<SkillManifest> availableManifests() {
+        return properties.isAutoInject() ? skillRegistry.enabled() : List.of();
+    }
+
+    private List<SkillManifest> selectMentioned(String userInput, List<SkillManifest> available) {
+        Set<String> names = new LinkedHashSet<>();
+        MENTION.matcher(userInput).results()
+                .map(match -> match.group(1).toLowerCase(Locale.ROOT))
+                .forEach(names::add);
+        return names.stream()
+                .flatMap(name -> available.stream().filter(skill -> skill.name().equals(name)))
+                .toList();
     }
 
     /** 保持现有调用方只需获取注入文本的简洁接口。 */

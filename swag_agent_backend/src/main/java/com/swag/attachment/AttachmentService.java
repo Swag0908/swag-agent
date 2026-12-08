@@ -51,8 +51,6 @@ public class AttachmentService {
 
         List<AttachmentViews.AttachmentView> attachments = new ArrayList<>();
         List<AttachmentViews.UploadFailure> failures = new ArrayList<>();
-        int usedChars = 0;
-
         for (int i = 0; i < files.size(); i++) {
             MultipartFile file = files.get(i);
             String rawName = pickName(file, relativePaths, i);
@@ -70,29 +68,20 @@ public class AttachmentService {
             }
             if (file.getSize() > properties.getMaxFileBytes()) {
                 failures.add(new AttachmentViews.UploadFailure(name,
-                        "文件超过 " + megabytes(properties.getMaxFileBytes()) + "MB 上限"));
-                continue;
-            }
-            int remaining = properties.getMaxTotalChars() - usedChars;
-            if (remaining <= 0) {
-                failures.add(new AttachmentViews.UploadFailure(name,
-                        "本次上传的附件总字数已达到 " + properties.getMaxTotalChars() + " 字符上限"));
+                        "文件超过 " + mebibytes(properties.getMaxFileBytes()) + " MiB 上限"));
                 continue;
             }
 
             try {
                 byte[] bytes = file.getBytes();
-                int maxChars = Math.min(properties.getMaxCharsPerFile(), remaining);
                 AttachmentTextExtractor.Extraction extraction =
-                        AttachmentTextExtractor.extract(name, bytes, maxChars);
+                        AttachmentTextExtractor.extract(name, bytes);
                 if (!extraction.ok()) {
                     failures.add(new AttachmentViews.UploadFailure(name, extraction.error()));
                     continue;
                 }
-                LocalDateTime now = LocalDateTime.now();
                 AttachmentDO saved = repository.insert(userId, name, bytes.length, extraction.content(),
-                        extraction.charCount(), extraction.truncated(), now);
-                usedChars += extraction.content().length();
+                        LocalDateTime.now());
                 attachments.add(new AttachmentViews.AttachmentView(saved.id(), saved.name(),
                         saved.sizeBytes(), saved.charCount(), saved.truncated()));
             }
@@ -105,7 +94,7 @@ public class AttachmentService {
 
     /**
      * 按聊天请求里的附件 id 读取正文；不属于当前用户或已过期的 id 明确报错，避免静默丢附件。
-     * 同一轮的总字符预算在这里再兜一次，防止跨多次上传拼出超长上下文。
+     * 已保存的正文按提交顺序完整注入。旧版截断记录需要用原文件重新上传。
      */
     public List<AttachmentViews.PromptAttachment> resolveForPrompt(Long userId, List<Long> requestedIds) {
         requireUser(userId);
@@ -125,21 +114,16 @@ public class AttachmentService {
             throw badRequest("附件不存在或已过期，请重新上传：" + missing);
         }
 
-        List<AttachmentViews.PromptAttachment> parts = new ArrayList<>();
-        int usedChars = 0;
-        for (Long id : ids) {
-            AttachmentDO row = byId.get(id);
-            int remaining = properties.getMaxTotalChars() - usedChars;
-            String content = row.content();
-            boolean truncated = row.truncated();
-            if (content.length() > remaining) {
-                content = safePrefix(content, Math.max(0, remaining));
-                truncated = true;
-            }
-            usedChars += content.length();
-            parts.add(new AttachmentViews.PromptAttachment(row.name(), content, row.charCount(), truncated));
+        List<Long> needsReupload = ids.stream().map(byId::get)
+                .filter(row -> row.truncated() || row.sizeBytes() > properties.getMaxFileBytes())
+                .map(AttachmentDO::id).toList();
+        if (!needsReupload.isEmpty()) {
+            throw badRequest("附件已截断或超过当前大小上限，请重新上传：" + needsReupload);
         }
-        return parts;
+
+        return ids.stream().map(byId::get)
+                .map(row -> new AttachmentViews.PromptAttachment(row.name(), row.content()))
+                .toList();
     }
 
     /** 删除当前用户自己的附件；不存在时返回 false（由控制器转 404）。 */
@@ -176,18 +160,7 @@ public class AttachmentService {
         return new ResponseStatusException(HttpStatus.BAD_REQUEST, message);
     }
 
-    private long megabytes(long bytes) {
+    private long mebibytes(long bytes) {
         return bytes / (1024L * 1024L);
-    }
-
-    /** 按 UTF-16 长度截断，避免把 emoji 的代理对切成半个字符。 */
-    private static String safePrefix(String text, int maxChars) {
-        int cut = Math.min(maxChars, text.length());
-        if (cut > 0 && cut < text.length()
-                && Character.isHighSurrogate(text.charAt(cut - 1))
-                && Character.isLowSurrogate(text.charAt(cut))) {
-            cut--;
-        }
-        return text.substring(0, cut);
     }
 }

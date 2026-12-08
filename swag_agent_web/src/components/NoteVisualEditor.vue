@@ -1,7 +1,7 @@
 <script setup>
 import { onBeforeUnmount, onMounted, ref, shallowRef, useTemplateRef, watch } from 'vue'
-import { marked } from 'marked'
 import NoteTablePicker from './NoteTablePicker.vue'
+import { editableNoteHtml } from './noteHtmlEditor'
 import { CrepeBuilder } from '@milkdown/crepe/builder'
 import { blockEdit } from '@milkdown/crepe/feature/block-edit'
 import { cursor } from '@milkdown/crepe/feature/cursor'
@@ -43,6 +43,7 @@ const emit = defineEmits(['update:modelValue', 'unavailable'])
 const root = useTemplateRef('root')
 const ready = ref(false)
 const format = shallowRef()
+const editingHtml = ref(false)
 const shortcuts = useTemplateRef('shortcuts')
 const modifier = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl'
 let crepe
@@ -129,6 +130,11 @@ function actionTitle(action) {
   return action.shortcut ? `${action.label} (${modifier}+${action.shortcut})` : action.label
 }
 
+function trackHtmlFocus(event) {
+  const target = event.type === 'focusin' ? event.target : event.relatedTarget
+  editingHtml.value = !!target?.closest?.('.note-html')
+}
+
 const keyboardFormatting = $useKeymap('notesFormatting', {
   Link: { shortcuts: 'Mod-k', command: (ctx) => () => ctx.get(commandsCtx).call(toggleLinkCommand.key) },
   Strike: { shortcuts: 'Mod-Shift-x', command: (ctx) => () => ctx.get(commandsCtx).call(toggleStrikethroughCommand.key) },
@@ -137,15 +143,6 @@ const keyboardFormatting = $useKeymap('notesFormatting', {
 
 onMounted(async () => {
   try {
-    let hasHtml = false
-    marked.walkTokens(marked.lexer(props.modelValue), (token) => {
-      if (token.type === 'html') hasHtml = true
-    })
-    if (hasHtml) {
-      emit('unavailable', '这篇笔记含有 HTML，请在源码中编辑。')
-      return
-    }
-
     crepe = new CrepeBuilder({ root: root.value, defaultValue: props.modelValue, preserveSource: true })
       .addFeature(cursor)
       .addFeature(placeholder, { text: '开始写笔记，或在行首输入 / 插入内容…' })
@@ -184,7 +181,7 @@ onMounted(async () => {
       ctx.set(listenerConfigCtx, { debounce: 0 })
       // File import is handled by NotesView. The editor only stores durable image URLs.
       ctx.update(uploadConfig.key, (options) => ({ ...options, uploader: async () => [] }))
-    }).use(keyboardFormatting)
+    }).use(keyboardFormatting).use(editableNoteHtml(props.resolveImage))
 
     crepe.setReadonly(props.readonly)
     await crepe.create()
@@ -214,13 +211,13 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="visual-note" aria-label="可视化笔记编辑器">
+  <section class="visual-note" aria-label="可视化笔记编辑器" @focusin="trackHtmlFocus" @focusout="trackHtmlFocus">
     <div class="note-tools" role="group" aria-label="正文格式">
-      <select :value="format?.headingLevel || 0" :disabled="!ready || readonly" aria-label="段落样式" @change="changeHeading">
+      <select :value="format?.headingLevel || 0" :disabled="!ready || readonly || editingHtml" aria-label="段落样式" @change="changeHeading">
         <option value="0">正文</option>
         <option v-for="level in 6" :key="level" :value="level">标题 {{ level }}</option>
       </select>
-      <div v-for="group in actions" :key="group[0].label" class="tool-group">
+      <div v-for="(group, index) in actions" :key="group[0].label" class="tool-group">
         <button
           v-for="action in group"
           :key="action.label"
@@ -229,15 +226,15 @@ onBeforeUnmount(() => {
           :aria-label="action.label"
           :aria-pressed="action.active ? !!(format && action.active(format)) : undefined"
           :title="actionTitle(action)"
-          :disabled="!ready || readonly"
+          :disabled="!ready || readonly || (editingHtml && index > 0)"
           @pointerdown.prevent
           @click="runAction(action)"
         >{{ action.icon }}</button>
       </div>
       <div class="tool-group">
-        <NoteTablePicker :disabled="!ready || readonly" @insert="insertTable" />
+        <NoteTablePicker :disabled="!ready || readonly || editingHtml" @insert="insertTable" />
       </div>
-      <div v-if="format?.inTable" class="tool-group" role="group" aria-label="表格选择">
+      <div v-if="format?.inTable && !editingHtml" class="tool-group" role="group" aria-label="表格选择">
         <button type="button" :disabled="readonly" @pointerdown.prevent @click="selectTableAxis('row')">选中整行</button>
         <button type="button" :disabled="readonly" @pointerdown.prevent @click="selectTableAxis('col')">选中整列</button>
       </div>
@@ -383,6 +380,56 @@ onBeforeUnmount(() => {
 .note-paper :deep(.milkdown .milkdown-table-block .selectedCell) {
   outline: 1px solid var(--crepe-color-primary);
   outline-offset: -1px;
+}
+.note-paper :deep(.note-html-block) {
+  position: relative;
+  margin: 0.65em 0;
+}
+.note-paper :deep(.note-html-text) {
+  display: inline-block;
+  min-width: 0.6em;
+  min-height: 1em;
+  white-space: pre-wrap;
+}
+.note-paper :deep(.note-html-text:focus) {
+  outline: 1px solid var(--accent);
+  border-radius: 2px;
+}
+.note-paper :deep(.note-html-toggle) {
+  padding: 2px 5px;
+  color: var(--text-muted);
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  cursor: pointer;
+}
+.note-paper :deep(.note-html-block:not(.note-html-no-text) > .note-html-toggle[aria-expanded="false"]) {
+  position: absolute;
+  inset: 0 0 auto auto;
+  opacity: 0;
+}
+.note-paper :deep(.note-html-block:hover > .note-html-toggle[aria-expanded="false"]),
+.note-paper :deep(.note-html-block:focus-within > .note-html-toggle[aria-expanded="false"]) {
+  opacity: 1;
+}
+.note-paper :deep(.note-html-inline:not(.note-html-no-text) > .note-html-toggle) {
+  display: none;
+}
+.note-paper :deep(.note-html-toggle:focus-visible) {
+  outline: 1px solid var(--accent);
+}
+.note-paper :deep(.note-html-markup) {
+  display: block;
+  width: 100%;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-2);
+  color: var(--text);
+  font: 13px/1.5 var(--font-mono);
+}
+.note-paper :deep(.note-html-markup[hidden]) {
+  display: none;
 }
 @media (max-width: 560px) {
   .note-tools { padding: 6px 8px; gap: 3px 4px; }

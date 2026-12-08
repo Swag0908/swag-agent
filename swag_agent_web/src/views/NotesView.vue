@@ -1,7 +1,7 @@
 <script setup>
 import GitHubDailyLink from '../components/GitHubDailyLink.vue'
-import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
-import { useRouter } from 'vue-router'
+import { defineAsyncComponent, ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
+import { onBeforeRouteLeave, useRouter } from 'vue-router'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 import {
@@ -25,6 +25,7 @@ import { getUser, clearAuth, authHeaders } from '../auth'
 import { currentTheme, applyTheme } from '../theme'
 import { logout as logoutApi } from '../api/auth'
 
+const NoteVisualEditor = defineAsyncComponent(() => import('../components/NoteVisualEditor.vue'))
 const router = useRouter()
 const user = getUser()
 const isAdmin = computed(() => user?.role === 'ADMIN')
@@ -237,12 +238,10 @@ function fixSelectionAfterRemove(removedPath) {
 
 // ---------------- 移动（重命名/拖拽共用） ----------------
 async function moveEntry(from, to, isDir) {
-  // 若移动的是当前正在编辑的笔记（或其所在文件夹），先落盘再移动，避免丢内容
-  const affected =
-    currentPath.value === from ||
-    (isDir && !!currentPath.value && currentPath.value.startsWith(from + '/'))
-  if (affected) await flushSave()
-  await renameEntry(from, to)
+  await changeNotePath(from, async (affected) => {
+    await renameEntry(from, to)
+    if (affected) currentPath.value = to + currentPath.value.slice(from.length)
+  })
 
   const movedSelection = selectedPath.value === from || (isDir && selectedPath.value.startsWith(from + '/'))
   if (movedSelection) selectedPath.value = to + selectedPath.value.slice(from.length)
@@ -250,13 +249,7 @@ async function moveEntry(from, to, isDir) {
   if (movedContext) selectedDir.value = to + selectedDir.value.slice(from.length)
 
   await loadTree()
-  if (affected) {
-    const old = currentPath.value
-    if (old === from) await openNote(to)
-    else await openNote(to + old.slice(from.length))
-  } else {
-    ensureVisible(to)
-  }
+  ensureVisible(to)
 }
 
 // ---------------- 拖拽移动（笔记/文件夹 → 文件夹/根目录） ----------------
@@ -460,8 +453,8 @@ const currentPath = ref('')
 const text = ref('')
 const lastSaved = ref('')
 const saving = ref(false)
-const loadedPath = ref('')
-const status = ref('idle') // idle | saved | saving | error
+const noteMutation = ref(false)
+const status = ref('idle')
 const lastSavedAt = ref(0)
 
 const dirty = computed(() => text.value !== lastSaved.value)
@@ -471,64 +464,100 @@ const currentName = computed(() => (currentPath.value ? baseName(currentPath.val
 const currentDir = computed(() => parentOf(currentPath.value))
 
 const rendered = computed(() => {
-  if (!hasFile.value) return ''
+  if (!hasFile.value || (viewMode.value === 'visual' && !visualIssue.value)) return ''
   const html = marked.parse(text.value, { gfm: true, breaks: true })
-  return DOMPurify.sanitize(html)
+  const preview = DOMPurify.sanitize(html, { RETURN_DOM: true })
+  for (const image of preview.querySelectorAll('img[src]')) {
+    const url = image.getAttribute('src')
+    if (!isImportedResource(url)) continue
+    image.dataset.noteResource = url
+    image.removeAttribute('src')
+  }
+  return preview.innerHTML
 })
 
 let saveTimer = null
+let saveRequest = null
 function scheduleSave() {
   clearTimeout(saveTimer)
   saveTimer = setTimeout(flushSave, 800)
 }
 
 async function flushSave() {
-  if (!hasFile.value || saving.value || !dirty.value) return
   clearTimeout(saveTimer)
-  saving.value = true
-  status.value = 'saving'
-  const snapshot = text.value
-  try {
-    const res = await saveNote(currentPath.value, snapshot)
-    lastSaved.value = snapshot
-    lastSavedAt.value = res?.modified || Date.now()
-    status.value = 'saved'
-  } catch (e) {
-    status.value = 'error'
-    toast(e?.message || '保存失败')
-  } finally {
-    saving.value = false
+  while (hasFile.value && (saveRequest || dirty.value)) {
+    if (!saveRequest) {
+      const path = currentPath.value
+      const snapshot = text.value
+      saving.value = true
+      status.value = 'saving'
+      saveRequest = saveNote(path, snapshot).then((res) => {
+        lastSaved.value = snapshot
+        lastSavedAt.value = res?.modified || Date.now()
+        status.value = 'saved'
+        return true
+      }).catch((error) => {
+        status.value = 'error'
+        toast(error?.message || '保存失败')
+        return false
+      }).finally(() => {
+        saveRequest = null
+        saving.value = false
+      })
+    }
+    if (!(await saveRequest)) return false
   }
+  return true
 }
 
 watch(text, (value) => {
-  if (currentPath.value && value !== lastSaved.value && loadedPath.value === currentPath.value) {
-    status.value = dirty.value ? 'dirty' : status.value
+  if (hasFile.value && value !== lastSaved.value) {
+    if (!saving.value) status.value = 'dirty'
     scheduleSave()
   }
 })
 
 let openSeq = 0
 async function openNote(path) {
-  if (path === currentPath.value && loadedPath.value === path) return
-  await flushSave()
+  if (noteMutation.value) return
   const token = ++openSeq
+  if (path === currentPath.value) {
+    showTree.value = false
+    return
+  }
+  if (!(await flushSave()) || token !== openSeq) return
   try {
     const file = await getNote(path)
-    if (token !== openSeq) return // 期间用户已切换/清空，丢弃过期结果
+    if (token !== openSeq) return
+    if (!(await flushSave()) || token !== openSeq) return
+    visualIssue.value = ''
     currentPath.value = path
-    loadedPath.value = path
     text.value = file.content || ''
     lastSaved.value = file.content || ''
     lastSavedAt.value = file.modified || 0
     status.value = 'saved'
+    showTree.value = false
     await nextTick()
     previewEl.value?.scrollTo({ top: 0 })
     ensureVisible(path)
   } catch (e) {
     if (token !== openSeq) return
     toast(e?.message || '读取笔记失败')
-    loadedPath.value = ''
+  }
+}
+
+async function changeNotePath(path, change) {
+  if (noteMutation.value) throw new Error('正在处理当前笔记，请稍候')
+  const affected = currentPath.value === path || currentPath.value.startsWith(path + '/')
+
+  // Finish writes to the old path before moving it or putting it in the trash.
+  noteMutation.value = true
+  openSeq++
+  try {
+    if (affected && !(await flushSave())) throw new Error('请先保存当前笔记，再操作该路径')
+    return await change(affected)
+  } finally {
+    noteMutation.value = false
   }
 }
 
@@ -544,26 +573,18 @@ function ensureVisible(path) {
   openPaths.value = next
 }
 
-function onEditorInput(e) {
-  text.value = e.target.value
+function onSaveKeydown(event) {
+  if (event.isComposing || !hasFile.value || (!event.metaKey && !event.ctrlKey) || event.key.toLowerCase() !== 's') return
+  event.preventDefault()
+  if (!noteMutation.value) flushSave()
 }
 
-function onKeydown(e) {
-  if ((e.metaKey || e.ctrlKey) && e.key === 's') {
-    e.preventDefault()
-    flushSave()
-    return
-  }
-  if (e.key === 'Tab') {
-    e.preventDefault()
-    const el = e.target
-    const start = el.selectionStart
-    const end = el.selectionEnd
-    text.value = text.value.slice(0, start) + '  ' + text.value.slice(end)
-    requestAnimationFrame(() => {
-      el.selectionStart = el.selectionEnd = start + 2
-    })
-  }
+function indentSource(event) {
+  if (event.shiftKey || event.isComposing || noteMutation.value) return
+  event.preventDefault()
+  const input = event.currentTarget
+  input.setRangeText('  ', input.selectionStart, input.selectionEnd, 'end')
+  text.value = input.value
 }
 
 // ---------------- 结构操作（新建/重命名/删除） ----------------
@@ -635,7 +656,7 @@ async function submitModal() {
       await loadTree()
       selectedDir.value = m.parent
       selectedPath.value = path
-      viewMode.value = 'edit' // 新建完成后直接进入编辑
+      setView('visual')
       await openNote(path)
     } else if (m.mode === 'dir') {
       const path = joinPath(m.parent, raw)
@@ -649,12 +670,13 @@ async function submitModal() {
     } else if (m.mode === 'rename') {
       await moveEntry(m.from, joinPath(m.parent, raw), !!m.dir)
     }
-    closeModal()
   } catch (e) {
     modalError.value = e?.message || '操作失败'
+    return
   } finally {
     modalBusy.value = false
   }
+  closeModal()
 }
 
 // 文件夹删除方式（整体回收站 / 笔记平铺到未分类）
@@ -669,14 +691,13 @@ async function submitFolderDelete(mode) {
   if (!fd || fd.busy) return
   fd.busy = true
   try {
-    if (mode === 'trash') {
-      await deleteFolder(fd.path, 'trash')
-      toast(`文件夹「${fd.name}」已移入回收站`)
-    } else {
-      await deleteFolder(fd.path, 'flatten')
-      toast(`文件夹「${fd.name}」已删除，笔记已移入「${UNCLASSIFIED}」`)
-    }
-    clearCurrentIfInside(fd.path)
+    await changeNotePath(fd.path, async () => {
+      await deleteFolder(fd.path, mode)
+      clearCurrentIfInside(fd.path)
+    })
+    toast(mode === 'trash'
+      ? `文件夹「${fd.name}」已移入回收站`
+      : `文件夹「${fd.name}」已删除，笔记已移入「${UNCLASSIFIED}」`)
     fixSelectionAfterRemove(fd.path)
     folderDelete.value = null
     await refreshAll()
@@ -700,8 +721,7 @@ async function removeRow(row) {
   }
   if (!window.confirm(`删除笔记「${row.name}」？将移入回收站，7 天后自动清除。`)) return
   try {
-    await deleteNote(row.path)
-    clearCurrentIfInside(row.path)
+    await trashNote(row.path)
     fixSelectionAfterRemove(row.path)
     toast('已移入回收站')
     await refreshAll()
@@ -715,14 +735,20 @@ async function deleteCurrent() {
   if (!window.confirm(`删除笔记「${currentPath.value}」？将移入回收站，7 天后自动清除。`)) return
   try {
     const removedPath = currentPath.value
-    await deleteNote(removedPath)
-    clearCurrent()
+    await trashNote(removedPath)
     fixSelectionAfterRemove(removedPath)
     toast('已移入回收站')
     await refreshAll()
   } catch (e) {
     toast(e?.message || '删除失败')
   }
+}
+
+function trashNote(path) {
+  return changeNotePath(path, async () => {
+    await deleteNote(path)
+    clearCurrentIfInside(path)
+  })
 }
 
 // ---------------- 回收站 ----------------
@@ -787,24 +813,32 @@ async function emptyTrash() {
 
 function clearCurrent() {
   openSeq++ // 使在途的 openNote 结果作废
+  clearTimeout(saveTimer)
   currentPath.value = ''
-  loadedPath.value = ''
   text.value = ''
   lastSaved.value = ''
   status.value = 'idle'
+  visualIssue.value = ''
 }
 
 // ---------------- 移动端布局与视图模式 ----------------
 const mobile = ref(false)
 const showTree = ref(false)
-// 视图模式：edit=左侧语法输入 + 右侧实时渲染；preview=仅渲染成品
-const viewMode = ref('edit')
+const viewMode = ref('visual')
+const noteModes = [
+  { id: 'visual', label: '编辑' },
+  { id: 'source', label: '源码' },
+  { id: 'preview', label: '预览' }
+]
+const visualIssue = ref('')
 const editorEl = ref(null)
 const mq = window.matchMedia('(max-width: 1080px)')
 
 function setView(mode) {
+  if (mode === viewMode.value || noteMutation.value) return
+  visualIssue.value = ''
   viewMode.value = mode
-  if (mode === 'edit') {
+  if (mode === 'source') {
     nextTick(() => editorEl.value?.focus())
   }
 }
@@ -830,6 +864,7 @@ const previewEl = ref(null)
 // Token 不会被写进 Markdown、DOM 链接或浏览器地址栏。
 const importedResourceCache = new Map()
 const importedObjectUrls = new Set()
+let resourceActive = true
 
 function isImportedResource(url) {
   return typeof url === 'string' && url.startsWith('/api/notes/resource?')
@@ -839,7 +874,9 @@ async function importedResourceUrl(url) {
   if (importedResourceCache.has(url)) return importedResourceCache.get(url)
   const pending = fetch(url, { headers: authHeaders() }).then(async (response) => {
     if (!response.ok) throw new Error(`附件读取失败 (HTTP ${response.status})`)
-    const objectUrl = URL.createObjectURL(await response.blob())
+    const blob = await response.blob()
+    if (!resourceActive) return ''
+    const objectUrl = URL.createObjectURL(blob)
     importedObjectUrls.add(objectUrl)
     return objectUrl
   }).catch((error) => {
@@ -850,17 +887,21 @@ async function importedResourceUrl(url) {
   return pending
 }
 
+function resolveEditorImage(url) {
+  return isImportedResource(url) ? importedResourceUrl(url).catch(() => '') : url
+}
+
 let resourceHydrateSeq = 0
 async function hydrateImportedImages() {
   const seq = ++resourceHydrateSeq
   await nextTick()
-  const images = document.querySelectorAll('.notes-app .md-preview img')
+  const images = previewEl.value?.querySelectorAll('.md-preview img[data-note-resource]') || []
   for (const image of images) {
-    const original = image.getAttribute('src')
+    const original = image.dataset.noteResource
     if (!isImportedResource(original)) continue
     try {
       const objectUrl = await importedResourceUrl(original)
-      if (seq === resourceHydrateSeq && image.isConnected && image.getAttribute('src') === original) {
+      if (seq === resourceHydrateSeq && image.isConnected) {
         image.setAttribute('src', objectUrl)
       }
     } catch {
@@ -885,13 +926,14 @@ async function onPreviewClick(event) {
   }
 }
 
-watch([rendered, viewMode], hydrateImportedImages, { flush: 'post' })
+watch([rendered, viewMode, visualIssue], hydrateImportedImages, { flush: 'post' })
 
 async function logout() {
   try {
-    await logoutApi()
-  } catch {
-    /* 本地登出优先 */
+    await changeNotePath(currentPath.value, () => logoutApi().catch(() => {}))
+  } catch (error) {
+    toast(error.message)
+    return
   }
   clearAuth()
   router.push({ name: 'login' })
@@ -904,18 +946,26 @@ function goStats() {
   router.push({ name: 'stats' })
 }
 
+function warnAboutUnsavedNote(event) {
+  if (!dirty.value && !saving.value) return
+  event.preventDefault()
+  event.returnValue = true
+}
+
+onBeforeRouteLeave(() => !noteMutation.value && flushSave())
+
 onMounted(() => {
   mq.addEventListener('change', onMqChange)
   onMqChange(mq)
   refreshAll()
-  window.addEventListener('beforeunload', flushSave)
+  window.addEventListener('beforeunload', warnAboutUnsavedNote)
 })
 
 onBeforeUnmount(() => {
   mq.removeEventListener('change', onMqChange)
-  window.removeEventListener('beforeunload', flushSave)
+  window.removeEventListener('beforeunload', warnAboutUnsavedNote)
   clearTimeout(saveTimer)
-  flushSave()
+  resourceActive = false
   for (const url of importedObjectUrls) URL.revokeObjectURL(url)
   importedObjectUrls.clear()
   importedResourceCache.clear()
@@ -923,7 +973,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="app notes-app">
+  <div class="app notes-app" @keydown.capture="onSaveKeydown">
     <header class="topbar">
       <div class="brand">
         <button v-if="mobile" class="icon-btn tree-toggle" title="笔记列表" @click="showTree = !showTree">
@@ -1098,7 +1148,6 @@ onBeforeUnmount(() => {
       </aside>
       <div v-if="mobile && showTree" class="tree-mask" @click="showTree = false"></div>
 
-      <!-- 工作区：编辑时双栏，预览时仅显示渲染结果 -->
       <section class="work-pane">
         <div v-if="hasFile" class="pane-head">
           <div class="file-title">
@@ -1106,6 +1155,7 @@ onBeforeUnmount(() => {
             <span
               class="save-state"
               :class="status"
+              role="status"
               :title="lastSavedAt ? '上次保存 ' + new Date(lastSavedAt).toLocaleTimeString() : ''"
             >
               <i></i>
@@ -1116,16 +1166,23 @@ onBeforeUnmount(() => {
             </span>
           </div>
 
-          <div class="mode-seg" role="tablist" aria-label="视图切换">
-            <button type="button" :class="{ active: viewMode === 'edit' }" @click="setView('edit')">编辑</button>
-            <button type="button" :class="{ active: viewMode === 'preview' }" @click="setView('preview')">预览</button>
+          <div class="mode-seg" role="group" aria-label="笔记视图">
+            <button
+              v-for="mode in noteModes"
+              :key="mode.id"
+              type="button"
+              :class="{ active: viewMode === mode.id }"
+              :aria-pressed="viewMode === mode.id"
+              :disabled="noteMutation"
+              @click="setView(mode.id)"
+            >{{ mode.label }}</button>
           </div>
 
           <div class="pane-actions">
             <button class="icon-btn small" :title="'新建笔记（目标：' + noteParent() + '）'" @click="openNewNote()">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3Z" /></svg>
             </button>
-            <button class="icon-btn small" title="保存 (⌘S / Ctrl+S)" :disabled="saving" @click="flushSave">
+            <button class="icon-btn small" title="保存 (⌘S / Ctrl+S)" :disabled="saving || noteMutation" @click="flushSave">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2Z" /><path d="M17 21v-8H7v8M7 3v5h8" /></svg>
             </button>
             <button class="icon-btn small danger" title="移入回收站" @click="deleteCurrent">
@@ -1134,24 +1191,33 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- 编辑模式：左侧 Markdown 源码，右侧实时渲染 -->
-        <div v-if="hasFile && viewMode === 'edit'" class="edit-split">
+        <NoteVisualEditor
+          v-if="hasFile && viewMode === 'visual' && !visualIssue"
+          :key="currentPath"
+          v-model="text"
+          :readonly="noteMutation"
+          :resolve-image="resolveEditorImage"
+          @unavailable="visualIssue = $event"
+        />
+
+        <div v-else-if="hasFile && viewMode === 'source'" class="edit-split">
           <section class="edit-source" aria-label="Markdown 语法输入区">
             <textarea
               v-model="text"
               ref="editorEl"
               class="md-editor"
+              aria-label="Markdown 源码"
               spellcheck="false"
               autocomplete="off"
               wrap="soft"
+              :readonly="noteMutation"
               placeholder="在这里输入 Markdown…"
-              @input="onEditorInput"
-              @keydown="onKeydown"
+              @keydown.tab="indentSource"
               @blur="flushSave"
             ></textarea>
             <div class="editor-statusbar">
               <span>{{ text.split('\n').length }} 行 · {{ text.length }} 字符</span>
-              <span>支持 GFM / ⌘S 立即保存</span>
+              <span>⌘S / Ctrl+S 保存</span>
             </div>
           </section>
 
@@ -1160,8 +1226,11 @@ onBeforeUnmount(() => {
           </section>
         </div>
 
-        <!-- 预览模式：只剩渲染后的成品 -->
-        <div v-else-if="hasFile && viewMode === 'preview'" ref="previewEl" class="preview-scroll preview-only">
+        <div v-else-if="hasFile" ref="previewEl" class="preview-scroll preview-only">
+          <div v-if="visualIssue" class="visual-issue" role="status">
+            {{ visualIssue }}
+            <button type="button" @click="setView('source')">打开源码</button>
+          </div>
           <article class="markdown md-preview" v-html="rendered" @click="onPreviewClick"></article>
         </div>
 
@@ -1595,20 +1664,6 @@ onBeforeUnmount(() => {
 }
 
 /* ---------- 编辑区 / 预览区 ---------- */
-.editor-pane,
-.preview-pane {
-  flex: 1 1 50%;
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  background: var(--bg-2);
-}
-.preview-pane {
-  border-left: 1px solid var(--border);
-  background: var(--bg);
-}
-
 .pane-head {
   display: flex;
   align-items: center;
@@ -1714,28 +1769,24 @@ onBeforeUnmount(() => {
   font-size: 11.5px;
 }
 
-.preview-head {
+.visual-issue {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 12px 16px;
-  border-bottom: 1px solid var(--border);
-  background: var(--surface);
-  min-height: 50px;
-}
-.preview-badge {
-  font-size: 11.5px;
-  letter-spacing: 0.08em;
-  font-weight: 650;
-  color: var(--accent);
-  border: 1px solid var(--border-strong);
-  padding: 3px 10px;
-  border-radius: 999px;
+  justify-content: space-between;
+  gap: 8px;
+  max-width: 920px;
+  margin: 0 auto 12px;
+  padding: 8px 12px;
+  border-radius: 8px;
   background: var(--accent-soft);
+  color: var(--text-2);
+  font-size: 13px;
 }
-.preview-hint {
-  font-size: 11.5px;
-  color: var(--text-muted);
+.visual-issue button {
+  flex: none;
+  padding: 4px;
+  color: var(--accent);
+  text-decoration: underline;
 }
 .preview-scroll {
   flex: 1;
@@ -2190,7 +2241,7 @@ onBeforeUnmount(() => {
   transform: translateX(100%);
 }
 
-/* ---------- 工作区（编辑/预览二选一） ---------- */
+/* ---------- 笔记工作区 ---------- */
 .work-pane {
   flex: 1 1 auto;
   min-width: 0;
@@ -2311,7 +2362,22 @@ onBeforeUnmount(() => {
 }
 @media (max-width: 560px) {
   .mode-seg button {
-    padding: 5px 12px;
+    padding: 5px 8px;
+  }
+  .work-pane .pane-head {
+    gap: 6px;
+    padding: 8px;
+  }
+  .work-pane .file-title {
+    gap: 5px;
+  }
+  .work-pane .save-state:not(.error) span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
   .work-pane .pane-actions .icon-btn.small:first-child {
     display: none; /* 极窄屏隐藏“新建笔记”，避免挤爆标题 */

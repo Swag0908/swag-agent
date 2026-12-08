@@ -9,11 +9,14 @@ import { authHeaders, clearAuth } from '../auth'
 /** 一次聊天流的回调集合。 */
 // onEvent(eventName, data) —— 每个 SSE 事件回调一次，data 是已解析好的 JSON 对象
 // onDelta(text)         —— 正文增量（content 事件）的便捷回调，等价于 onEvent
-export async function streamChat({ model, message, conversationId, signal, onDelta, onEvent }) {
+export async function streamChat({
+  model, message, conversationId, attachmentIds = [], signal, onDelta, onEvent
+}) {
   const params = new URLSearchParams()
   params.set('model', String(model))
   params.set('userInput', message)
   if (conversationId) params.set('conversationId', String(conversationId))
+  if (attachmentIds.length) params.set('attachmentIds', attachmentIds.join(','))
   const url = '/api/test/chat/stream/events?' + params.toString()
 
   // 显式带上会话 id：审计上下文按它把本次请求的事件挂到聊天会话上，
@@ -24,7 +27,7 @@ export async function streamChat({ model, message, conversationId, signal, onDel
 
   const res = await fetch(url, {
     signal,
-    headers: { Accept: 'text/event-stream', ...conversationHeaders, ...authHeaders() }
+    headers: { Accept: 'text/event-stream, application/json', ...conversationHeaders, ...authHeaders() }
   })
 
   if (res.status === 401) {
@@ -36,11 +39,19 @@ export async function streamChat({ model, message, conversationId, signal, onDel
   if (!res.ok) {
     let detail = ''
     try {
-      detail = await res.text()
+      const body = await res.text()
+      try {
+        const data = JSON.parse(body)
+        detail = data.message || data.detail || data.error || ''
+      } catch {
+        detail = body
+      }
     } catch {
       /* ignore */
     }
-    throw new Error(`请求失败 (HTTP ${res.status})${detail ? '：' + detail : ''}`)
+    const error = new Error(`请求失败 (HTTP ${res.status})${detail ? '：' + detail : ''}`)
+    error.status = res.status
+    throw error
   }
 
   const reader = res.body.getReader()
@@ -61,7 +72,7 @@ export async function streamChat({ model, message, conversationId, signal, onDel
     let data = {}
     try {
       data = JSON.parse(dataLines.join('\n'))
-      // Python 发送扁平对象；保留 Java 包装格式的兼容性，部署回滚后仍可流式聊天。
+      // 兼容后端包装格式 {"type":...,"data":{...}}，同时接受扁平对象。
       data = data.data ?? data
     } catch {
       // 数据不是 JSON（理论上不会发生）：当作纯文本增量，别丢掉内容

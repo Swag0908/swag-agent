@@ -1,4 +1,5 @@
 <script setup>
+import GitHubDailyLink from '../components/GitHubDailyLink.vue'
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { getUser } from '../auth'
@@ -139,6 +140,7 @@ onMounted(load)
       </div>
 
       <div class="topbar-actions">
+        <GitHubDailyLink class="nav-btn" />
         <button class="nav-btn" @click="router.push({ name: 'notes' })">Markdown 笔记</button>
         <button class="nav-btn" @click="router.push({ name: 'sites' })">常用网站</button>
         <button class="nav-btn" @click="router.push({ name: 'stats' })">效率统计</button>

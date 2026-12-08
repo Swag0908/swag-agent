@@ -1,6 +1,8 @@
 // 技能包管理接口（后端仅 ADMIN 角色放行，前端只负责隐藏入口，权限以后端为准）。
 import { api } from './http'
 
+export const listAvailableSkills = () => api('/skills/available', { timeoutMs: 10_000 })
+
 export const listSkills = () => api('/auth/admin/skills')
 
 export const setSkillEnabled = (name, enabled) =>

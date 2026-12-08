@@ -27,7 +27,9 @@ export async function api(path, { method = 'GET', body, headers = {}, timeoutMs 
     }
 
     if (!res.ok) {
-      let message = `请求失败 (HTTP ${res.status})`
+      let message = res.status === 413
+        ? '请求超过服务器的大小上限（HTTP 413）'
+        : `请求失败 (HTTP ${res.status})`
       try {
         const data = await res.json()
         // Spring Boot 可能返回 message，也可能返回 Problem Details 的 detail 或默认 error。
@@ -43,7 +45,7 @@ export async function api(path, { method = 'GET', body, headers = {}, timeoutMs 
     return text ? JSON.parse(text) : null
   } catch (e) {
     if (e?.name === 'AbortError') {
-      throw new Error(`请求超时（${Math.ceil(timeoutMs / 1000)} 秒），请检查服务器与 GitHub 的网络连接`)
+      throw new Error(`请求超时（${Math.ceil(timeoutMs / 1000)} 秒），请稍后重试`)
     }
     throw e
   } finally {

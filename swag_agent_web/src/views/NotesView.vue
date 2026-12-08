@@ -1,4 +1,5 @@
 <script setup>
+import GitHubDailyLink from '../components/GitHubDailyLink.vue'
 import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import { useRouter } from 'vue-router'
 import { marked } from 'marked'
@@ -943,6 +944,7 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="topbar-actions">
+        <GitHubDailyLink class="nav-btn" />
         <span class="desktop-only"><button class="nav-btn" @click="goStats">效率统计</button></span>
         <span v-if="isAdmin" class="desktop-only">
           <button class="nav-btn" @click="router.push({ name: 'traces' })">调用链</button>

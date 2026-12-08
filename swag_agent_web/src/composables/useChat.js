@@ -36,7 +36,7 @@ export function conversationLabel(conv) {
   return conv.title || '新对话'
 }
 
-export function useChat() {
+export function useChat({ onConversationChange = () => {} } = {}) {
   const messages = reactive([])
   const sending = ref(false)
   const modelId = ref(storedModelId())
@@ -74,7 +74,7 @@ export function useChat() {
    * <p>尽量复用本地已有的 id：`:key` 变化会让 Vue 重建整个消息组件，
    * 表现就是每轮回复结束后整屏消息重放一次入场动画。
    * - 先按 serverId 匹配（重新打开会话、删除消息后的对齐）
-   * - preserveLocalIds 时再按位置兜底匹配（刚发完一轮，本地那两条还没有 serverId）
+   * - preserveLocalIds 时对齐刚发完的本地消息（此时它们还没有 serverId）
    *
    * <p>刚跑完一轮时（preserveLocalIds），本地还留着「思考过程」和工具调用记录，
    * 这些后端不落库，所以这里原样保留，避免刚落库就把过程记录抹掉。
@@ -83,6 +83,9 @@ export function useChat() {
     const incoming = Array.isArray(list) ? list : []
     const previous = messages.slice()
     const reused = new Set()
+    // 重试前失败的消息可能只存在于本地，提问的附件不能按整个列表的下标匹配。
+    const latestUser = preserveLocalIds ? previous.findLast((m) => m.role === 'user') : null
+    const latestSavedUser = latestUser ? incoming.findLast((m) => m.role === 'user') : null
 
     const next = incoming.map((m, index) => {
       const role = m.role === 'user' ? 'user' : 'assistant'
@@ -90,8 +93,11 @@ export function useChat() {
         ? null
         : previous.find((p) => p.serverId != null && String(p.serverId) === String(m.id))
       if (!local && preserveLocalIds) {
-        const candidate = previous[index]
-        if (candidate && !reused.has(candidate.id) && candidate.role === role) {
+        const candidate = role === 'user'
+          ? (m === latestSavedUser && latestUser?.content === m.content ? latestUser : null)
+          : previous[index]
+        if (candidate && candidate.serverId == null && !reused.has(candidate.id) &&
+            candidate.role === role && !candidate.error) {
           local = candidate
         }
       }
@@ -102,6 +108,7 @@ export function useChat() {
         serverId: m.id ?? null,
         role,
         content: m.content || '',
+        attachments: local?.attachments,
         streaming: false,
         error: local ? local.error : false,
         // 过程信息（后端不落库，刷新后为空）
@@ -127,9 +134,11 @@ export function useChat() {
   /** 新建会话：仅清空当前视图，首个提问发出时才在后端真正建档。 */
   function newConversation() {
     stop()
+    onConversationChange()
     messages.splice(0, messages.length)
     conversationId.value = null
     conversationTitle.value = ''
+    loadingHistory.value = false
     localStorage.removeItem(ACTIVE_CONVERSATION_KEY)
   }
 
@@ -137,15 +146,19 @@ export function useChat() {
   async function openConversation(conv) {
     if (!conv || conv.id == null) return
     stop()
+    onConversationChange()
     conversationId.value = conv.id
     conversationTitle.value = conv.title || ''
     messages.splice(0, messages.length)
     loadingHistory.value = true
     localStorage.setItem(ACTIVE_CONVERSATION_KEY, String(conv.id))
     try {
-      applyServerMessages(await getConversationMessages(conv.id))
+      const list = await getConversationMessages(conv.id)
+      if (conversationId.value === conv.id) applyServerMessages(list)
     } catch (e) {
+      if (conversationId.value !== conv.id) return
       // 会话不存在/已失效：退出该会话状态，回到空白新会话
+      loadingHistory.value = false
       conversationId.value = null
       conversationTitle.value = ''
       localStorage.removeItem(ACTIVE_CONVERSATION_KEY)
@@ -158,7 +171,7 @@ export function useChat() {
         error: true
       })
     } finally {
-      loadingHistory.value = false
+      if (conversationId.value === conv.id) loadingHistory.value = false
     }
   }
 
@@ -174,7 +187,7 @@ export function useChat() {
     conversations.value = conversations.value.filter(
       (item) => String(item.id) !== String(conv.id)
     )
-    if (deletingActive) newConversation()
+    if (deletingActive && String(conv.id) === String(conversationId.value)) newConversation()
   }
 
   /** 清空全部历史会话（后端同时回收记忆与审计记录）。 */
@@ -242,14 +255,32 @@ export function useChat() {
     applyServerMessages(await deleteConversationMessageApi(conversationId.value, serverId))
   }
 
-  async function send(raw) {
+  async function send(raw, attachments = []) {
     const text = String(raw ?? '').trim()
-    if (!text || sending.value) return
+    if (!text || sending.value || loadingHistory.value) return { ok: false }
 
-    // 草稿会话首次提问：先在后端建会话，拿到 id 后再流式对话
-    if (conversationId.value == null) {
-      try {
-        const created = await createConversation()
+    const request = new AbortController()
+    controller = request
+    sending.value = true
+    try {
+      // 草稿会话首次提问：先在后端建会话，拿到 id 后再流式对话
+      if (conversationId.value == null) {
+        let created
+        try {
+          created = await createConversation()
+        } catch (error) {
+          if (request.signal.aborted) return { ok: false }
+          messages.push({
+            id: nextId(),
+            serverId: null,
+            role: 'assistant',
+            content: '> ⚠️ 创建会话失败：' + (error?.message || '网络错误'),
+            streaming: false,
+            error: true
+          })
+          return { ok: false, error }
+        }
+        if (request.signal.aborted) return { ok: false }
         conversationId.value = created.id
         conversationTitle.value = titleOf(text)
         localStorage.setItem(ACTIVE_CONVERSATION_KEY, String(created.id))
@@ -262,20 +293,36 @@ export function useChat() {
           createdAtMs: created.createdAtMs,
           updatedAtMs: created.updatedAtMs
         })
-      } catch (e) {
-        messages.push({
-          id: nextId(),
-          serverId: null,
-          role: 'assistant',
-          content: '> ⚠️ 创建会话失败：' + (e?.message || '网络错误'),
-          streaming: false,
-          error: true
-        })
-        return
       }
+      const id = conversationId.value
+      const result = await streamReply(text, id, attachments, request.signal)
+      // 保留失败信息，成功或主动停止后回填已落库的消息 id。
+      if (String(conversationId.value) === String(id) && (result.ok || result.stopped)) {
+        try {
+          await syncMessages(id, { preserveLocalIds: true })
+        } catch {
+          // 取不到就保留本地视图，删除按钮会自动隐藏
+        }
+      }
+      return result
+    } finally {
+      sending.value = false
+      controller = null
+      void refreshConversations().then(() => {
+        const cur = conversations.value.find((c) => String(c.id) === String(conversationId.value))
+        if (cur) conversationTitle.value = cur.title || conversationTitle.value
+      })
     }
+  }
 
-    messages.push({ id: nextId(), serverId: null, role: 'user', content: text })
+  async function streamReply(text, id, attachments, signal) {
+    messages.push({
+      id: nextId(),
+      serverId: null,
+      role: 'user',
+      content: text,
+      attachments: attachments.map(({ id, name, sizeBytes }) => ({ id, name, sizeBytes }))
+    })
 
     // 助手这条消息除了正文，还挂着一轮的「干活过程」：
     // reasoning 是工具调用前后的铺垫文字，tools 是工具调用记录，activeTool 指向正在跑的那个。
@@ -323,16 +370,15 @@ export function useChat() {
     }
 
     let sawToolCall = false
-
-    sending.value = true
-    controller = new AbortController()
+    let completed = false
 
     try {
       await streamChat({
         model: modelId.value,
         message: text,
-        conversationId: conversationId.value,
-        signal: controller.signal,
+        conversationId: id,
+        attachmentIds: attachments.map(({ id }) => id),
+        signal,
         onDelta: (chunk) => {
           assistant.content += chunk
           assistant.thinking = false
@@ -357,45 +403,32 @@ export function useChat() {
             assistant.error = true
             assistant.content +=
               (assistant.content ? '\n\n' : '') + '> ⚠️ ' + (data.message || '服务异常')
+          } else if (eventName === 'done') {
+            completed = true
           }
         }
       })
-      assistant.streaming = false
-      assistant.thinking = false
-      assistant.activeTool = null
-      assistant.keepEphemeral = true
-    } catch (err) {
-      assistant.streaming = false
-      assistant.thinking = false
-      assistant.activeTool = null
-      assistant.keepEphemeral = true
-      if (err && err.name === 'AbortError') {
+      if (!completed && !assistant.error) throw new Error('回复意外中断，请重试')
+      return { ok: completed && !assistant.error }
+    } catch (error) {
+      if (error?.name === 'AbortError') {
         assistant.tools.forEach((t) => {
           if (t.status === 'running') t.status = 'failed'
         })
         if (!assistant.content.trim()) {
           assistant.content = '（已停止）'
         }
-      } else {
-        assistant.error = true
-        assistant.content +=
-          (assistant.content ? '\n\n' : '') + '> ⚠️ ' + (err?.message || '网络错误')
+        return { ok: false, stopped: true }
       }
+      assistant.error = true
+      assistant.content +=
+        (assistant.content ? '\n\n' : '') + '> ⚠️ ' + (error?.message || '网络错误')
+      return { ok: false, error }
     } finally {
-      sending.value = false
-      controller = null
-      // 会话标题/排序在服务端已更新，静默刷新列表保持与后端一致
-      await refreshConversations()
-      const cur = conversations.value.find((c) => String(c.id) === String(conversationId.value))
-      if (cur) conversationTitle.value = cur.title || conversationTitle.value
-      // 回填服务端消息 id：本地消息本身没有 id，不取回来就没法删除单条对话。
-      // preserveLocalIds 让刚发出的这两条沿用本地 id，避免整屏重放入场动画；
-      // 处理过程（reasoning/tools）后端不落库，由 applyServerMessages 原样保留。
-      try {
-        await syncMessages(conversationId.value, { preserveLocalIds: true })
-      } catch {
-        // 取不到就保留本地视图，删除按钮会自动隐藏
-      }
+      assistant.streaming = false
+      assistant.thinking = false
+      assistant.activeTool = null
+      assistant.keepEphemeral = true
     }
   }
 

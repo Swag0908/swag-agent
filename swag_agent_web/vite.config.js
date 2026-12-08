@@ -1,7 +1,7 @@
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
 
-// 前端通过 /api 前缀调用后端，开发环境由 Vite 代理转发到 Python 的 8081 端口。
+// 前端通过 /api 前缀调用后端，开发环境由 Vite 代理转发到 Java 的 8080 端口。
 export default defineConfig({
   plugins: [vue()],
   server: {
@@ -9,7 +9,7 @@ export default defineConfig({
     host: true,
     proxy: {
       '/api': {
-        target: 'http://localhost:8081',
+        target: 'http://localhost:8080',
         changeOrigin: true,
         rewrite: (path) => path.replace(/^\/api/, '')
       },

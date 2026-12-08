@@ -1,4 +1,5 @@
 <script setup>
+import GitHubDailyLink from '../components/GitHubDailyLink.vue'
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
 import {
@@ -436,6 +437,7 @@ onUnmounted(() => {
       </div>
 
       <div class="topbar-actions">
+        <GitHubDailyLink class="nav-btn" />
         <button class="nav-btn" @click="router.push({ name: 'notes' })">Markdown 笔记</button>
         <button v-if="isAdmin" class="nav-btn" @click="router.push({ name: 'traces' })">调用链</button>
         <button class="nav-btn" @click="router.push({ name: 'chat' })">返回聊天</button>

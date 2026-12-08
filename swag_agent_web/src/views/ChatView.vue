@@ -1,7 +1,9 @@
 <script setup>
+import GitHubDailyLink from '../components/GitHubDailyLink.vue'
 import { ref, watch, nextTick, computed, onMounted, onBeforeUnmount } from 'vue'
 import { useRouter } from 'vue-router'
 import { useChat, ACTIVE_CONVERSATION_KEY, conversationLabel } from '../composables/useChat'
+import { isFileDrag, useAttachments } from '../composables/useAttachments'
 import ChatMessage from '../components/ChatMessage.vue'
 import ChatInput from '../components/ChatInput.vue'
 import EmptyState from '../components/EmptyState.vue'
@@ -21,6 +23,13 @@ const MODELS = [
 
 const router = useRouter()
 const {
+  attachments, uploading, errors: attachmentErrors, addFiles, addDrop, addPastedText,
+  reportError: reportAttachmentError, remove: removeAttachment, sendWithAttachments,
+  reset: resetAttachments
+} = useAttachments()
+const dragDepth = ref(0)
+const composerText = ref('')
+const {
   messages,
   sending,
   modelId,
@@ -39,7 +48,8 @@ const {
   reorderFavorites,
   deleteMessage,
   refreshConversations
-} = useChat()
+} = useChat({ onConversationChange: resetAttachments })
+const attachmentInputDisabled = computed(() => sending.value || uploading.value || loadingHistory.value)
 const user = ref(getUser())
 const isAdmin = computed(() => user.value?.role === 'ADMIN')
 
@@ -87,7 +97,7 @@ onMounted(async () => {
   await refreshUser()
   await refreshConversations()
   // 优先恢复上次打开的会话；其次自动打开最近会话，避免每次都要重新输入相同问题
-  if (conversationId.value == null) {
+  if (conversationId.value == null && !attachmentInputDisabled.value && !attachments.value.length) {
     const saved = Number(localStorage.getItem(ACTIVE_CONVERSATION_KEY))
     const target =
       conversations.value.find((c) => Number(c.id) === saved) ||
@@ -96,7 +106,11 @@ onMounted(async () => {
     if (target) await openConversation(target)
   }
 })
-onBeforeUnmount(() => document.removeEventListener('click', onDocClick))
+onBeforeUnmount(() => {
+  document.removeEventListener('click', onDocClick)
+  stop()
+  void resetAttachments()
+})
 
 function selectMobileModel(model) {
   modelId.value = model.id
@@ -140,7 +154,7 @@ async function startNewChat() {
 
 async function onSelectConversation(conv) {
   histOpen.value = false
-  await openConversation(conv)
+  if (conv.id !== conversationId.value) await openConversation(conv)
 }
 
 async function onDeleteConversation(conv) {
@@ -208,6 +222,8 @@ async function onClearConversations() {
 }
 
 async function logout() {
+  stop()
+  void resetAttachments()
   try {
     await logoutApi()
   } catch {
@@ -258,11 +274,57 @@ const currentTitle = computed(() => {
   return messages.length ? '当前会话' : '新任务'
 })
 
+function onDragEnter(event) {
+  if (!isFileDrag(event.dataTransfer)) return
+  event.preventDefault()
+  dragDepth.value++
+}
+
+function onDragOver(event) {
+  if (!isFileDrag(event.dataTransfer)) return
+  event.preventDefault()
+  event.dataTransfer.dropEffect = attachmentInputDisabled.value ? 'none' : 'copy'
+}
+
+function onDragLeave() {
+  if (dragDepth.value) dragDepth.value--
+}
+
+async function onDrop(event) {
+  dragDepth.value = 0
+  if (!isFileDrag(event.dataTransfer)) return
+  event.preventDefault()
+  if (attachmentInputDisabled.value) return
+  try {
+    await addDrop(event.dataTransfer)
+  } catch (error) {
+    reportAttachmentError(error?.message || '读取拖入文件失败')
+  }
+}
+
+function onFilesSelected(files) {
+  if (!attachmentInputDisabled.value) return addFiles(files)
+}
+
+function onTextPasted(text) {
+  if (!attachmentInputDisabled.value) return addPastedText(text)
+}
+
 async function handleSend(text) {
+  if (attachmentInputDisabled.value) return
   atBottom.value = true
   scrollToBottom(false)
-  await send(text)
+  const result = await sendWithAttachments((submitted) => send(text, submitted))
   panelRef.value?.refresh()
+  return result
+}
+
+async function sendComposer(text) {
+  if (attachmentInputDisabled.value) return
+  const original = composerText.value
+  composerText.value = ''
+  const result = await handleSend(text)
+  if (result && !result.ok && !composerText.value) composerText.value = original
 }
 </script>
 
@@ -342,6 +404,7 @@ async function handleSend(text) {
             </svg>
             <span>常用网站</span>
           </button>
+          <GitHubDailyLink class="sidebar-link" />
           <button class="sidebar-link" type="button" @click="goNotes">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
               <path d="M6 3h9l4 4v14H6V3Z" />
@@ -401,7 +464,17 @@ async function handleSend(text) {
       </div>
     </aside>
 
-    <section class="workspace">
+    <section
+      class="workspace"
+      :class="{ 'attachment-dragging': dragDepth && !attachmentInputDisabled }"
+      @dragenter="onDragEnter"
+      @dragover="onDragOver"
+      @dragleave="onDragLeave"
+      @drop="onDrop"
+    >
+      <div v-if="dragDepth && !attachmentInputDisabled" class="attachment-drop-target" aria-hidden="true">
+        松手上传文件或文件夹
+      </div>
       <header class="workspace-bar">
         <div class="mobile-brand">
           <img src="/brand/cowhorse-glyph-256.png" alt="" />
@@ -454,6 +527,7 @@ async function handleSend(text) {
               <button type="button" class="more-action" @click="memoryOpen = true; moreOpen = false">我的记忆</button>
               <button type="button" class="more-action" @click="panelOpen = true; moreOpen = false">今日待办</button>
               <button type="button" class="more-action" @click="goSites">常用网站</button>
+              <GitHubDailyLink class="more-action" @click="moreOpen = false" />
               <button type="button" class="more-action" @click="goNotes">Markdown 笔记</button>
               <button type="button" class="more-action" @click="goStats">效率统计</button>
               <button v-if="isAdmin" type="button" class="more-action" @click="goSkills">技能管理</button>
@@ -490,7 +564,20 @@ async function handleSend(text) {
 
       <footer class="composer">
         <div class="composer-inner">
-          <ChatInput :sending="sending" @send="handleSend" @stop="stop" />
+          <ChatInput
+            v-model="composerText"
+            :sending="sending"
+            :uploading="uploading"
+            :disabled="loadingHistory"
+            :attachments="attachments"
+            :errors="attachmentErrors"
+            @send="sendComposer"
+            @stop="stop"
+            @files-selected="onFilesSelected"
+            @text-pasted="onTextPasted"
+            @remove-attachment="removeAttachment"
+            @attach-error="reportAttachmentError"
+          />
           <p class="composer-hint">Cowhourse Legend 可能会犯错。重要信息请再次核对。</p>
         </div>
       </footer>
@@ -542,3 +629,26 @@ async function handleSend(text) {
     <AdminPanel :open="adminOpen" @close="adminOpen = false" />
   </div>
 </template>
+
+<style scoped>
+.attachment-dragging {
+  outline: 2px dashed var(--accent);
+  outline-offset: -3px;
+}
+
+.attachment-drop-target {
+  position: absolute;
+  z-index: 35;
+  top: 75px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 9px 14px;
+  border: 1px solid var(--accent-ring);
+  border-radius: var(--radius-sm);
+  background: var(--surface-solid);
+  color: var(--text);
+  font-size: 13px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+</style>

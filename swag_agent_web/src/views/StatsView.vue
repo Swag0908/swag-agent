@@ -1,4 +1,5 @@
 <script setup>
+import GitHubDailyLink from '../components/GitHubDailyLink.vue'
 import { ref, onMounted, computed } from 'vue'
 import { useRouter } from 'vue-router'
 import { getStats } from '../api/todo'
@@ -74,6 +75,7 @@ onMounted(load)
       </div>
 
       <div class="topbar-actions">
+        <GitHubDailyLink class="nav-btn" />
         <button class="nav-btn" @click="router.push({ name: 'notes' })">Markdown 笔记</button>
         <button class="nav-btn" @click="router.push({ name: 'sites' })">常用网站</button>
         <button v-if="isAdmin" class="nav-btn" @click="router.push({ name: 'skills' })">技能管理</button>

@@ -2,6 +2,7 @@
 import { computed } from 'vue'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
+import { formatAttachmentSize } from '../composables/useAttachments'
 
 const props = defineProps({
   message: { type: Object, required: true },
@@ -113,7 +114,18 @@ const reasoning = computed(() => (props.message.reasoning || '').trim())
           </span>
         </div>
       </template>
-      <div v-else class="text">{{ message.content }}</div>
+      <template v-else>
+        <ul v-if="message.attachments?.length" class="message-attachments" aria-label="消息附件">
+          <li v-for="attachment in message.attachments" :key="attachment.id" class="message-attachment">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+              <path d="M6 3h8l4 4v14H6Z M14 3v5h4 M9 12h6 M9 16h6" />
+            </svg>
+            <span class="message-attachment-name" :title="attachment.name">{{ attachment.name }}</span>
+            <span class="message-attachment-size">{{ formatAttachmentSize(attachment.sizeBytes) }}</span>
+          </li>
+        </ul>
+        <div v-if="message.content" class="text">{{ message.content }}</div>
+      </template>
     </div>
 
     <button
@@ -130,3 +142,50 @@ const reasoning = computed(() => (props.message.reasoning || '').trim())
     </button>
   </div>
 </template>
+
+<style scoped>
+.message-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.message-attachments + .text {
+  margin-top: 8px;
+}
+
+.message-attachment {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 4px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--accent-soft);
+  font-size: 12px;
+}
+
+.message-attachment svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+
+.message-attachment-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.message-attachment-size {
+  flex: none;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+</style>

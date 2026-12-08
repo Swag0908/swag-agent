@@ -1,6 +1,7 @@
 <script setup>
 import { onBeforeUnmount, onMounted, ref, shallowRef, useTemplateRef, watch } from 'vue'
 import { marked } from 'marked'
+import NoteTablePicker from './NoteTablePicker.vue'
 import { CrepeBuilder } from '@milkdown/crepe/builder'
 import { blockEdit } from '@milkdown/crepe/feature/block-edit'
 import { cursor } from '@milkdown/crepe/feature/cursor'
@@ -15,11 +16,12 @@ import { listenerConfigCtx } from '@milkdown/kit/plugin/listener'
 import { undoCommand, redoCommand } from '@milkdown/kit/plugin/history'
 import { uploadConfig } from '@milkdown/kit/plugin/upload'
 import {
-  addBlockTypeCommand, codeBlockSchema, headingSchema, paragraphSchema, setBlockTypeCommand,
+  codeBlockSchema, headingSchema, paragraphSchema, setBlockTypeCommand,
   toggleBlockquoteCommand, toggleBulletListCommand, toggleEmphasisCommand, toggleInlineCodeCommand,
   toggleOrderedListCommand, toggleStrongCommand
 } from '@milkdown/kit/preset/commonmark'
-import { createTable, getGfmFormat, toggleStrikethroughCommand, toggleTaskListCommand } from '@milkdown/kit/preset/gfm'
+import { getGfmFormat, insertTableCommand, toggleStrikethroughCommand, toggleTaskListCommand } from '@milkdown/kit/preset/gfm'
+import { CellSelection, isInTable, selectionCell } from '@milkdown/kit/prose/tables'
 import { $useKeymap } from '@milkdown/kit/utils'
 import '@milkdown/crepe/theme/common/prosemirror.css'
 import '@milkdown/crepe/theme/common/reset.css'
@@ -65,7 +67,6 @@ const actions = [
   ],
   [
     { label: '链接', icon: '链接', command: toggleLinkCommand, shortcut: 'K' },
-    { label: '表格', icon: '表格', run: insertTable },
     { label: '代码块', icon: '代码块', run: (ctx) => setBlock(ctx, codeBlockSchema), active: (f) => f.block === 'code_block' }
   ]
 ]
@@ -87,15 +88,34 @@ function setBlock(ctx, schema, attrs) {
   ctx.get(commandsCtx).call(setBlockTypeCommand.key, { nodeType: schema.type(ctx), attrs })
 }
 
-function insertTable(ctx) {
-  ctx.get(commandsCtx).call(addBlockTypeCommand.key, { nodeType: createTable(ctx, 3, 3) })
+function insertTable(size) {
+  runAction({ command: insertTableCommand, payload: size })
+}
+
+function selectTableAxis(axis) {
+  runAction({ run: (ctx) => {
+    const view = ctx.get(editorViewCtx)
+    const { state } = view
+    if (!isInTable(state)) return
+    const current = state.selection
+    const anchor = current instanceof CellSelection ? current.$anchorCell : selectionCell(state)
+    const head = current instanceof CellSelection ? current.$headCell : anchor
+    const selection = axis === 'row'
+      ? CellSelection.rowSelection(anchor, head)
+      : CellSelection.colSelection(anchor, head)
+    view.dispatch(state.tr.setSelection(selection))
+  } })
+}
+
+function updateFormat(ctx, state = ctx.get(editorViewCtx).state) {
+  format.value = { ...getGfmFormat(ctx, state), inTable: isInTable(state) }
 }
 
 function runAction(action) {
   if (!ready.value || props.readonly) return
   crepe.editor.action((ctx) => {
     ctx.get(editorViewCtx).focus()
-    if (action.command) ctx.get(commandsCtx).call(action.command.key)
+    if (action.command) ctx.get(commandsCtx).call(action.command.key, action.payload)
     else action.run(ctx)
   })
 }
@@ -155,8 +175,8 @@ onMounted(async () => {
         .markdownUpdated((_ctx, markdown) => {
           if (ready.value && !disposed) emit('update:modelValue', markdown)
         })
-        .stateUpdated((ctx) => {
-          if (ready.value && !disposed) format.value = getGfmFormat(ctx)
+        .stateUpdated((ctx, state) => {
+          if (ready.value && !disposed) updateFormat(ctx, state)
         }))
 
     crepe.editor.config((ctx) => {
@@ -174,7 +194,7 @@ onMounted(async () => {
       el.setAttribute('role', 'textbox')
       el.setAttribute('aria-label', '笔记正文')
       el.setAttribute('aria-multiline', 'true')
-      format.value = getGfmFormat(ctx)
+      updateFormat(ctx)
     })
     ready.value = true
   } catch (error) {
@@ -213,6 +233,13 @@ onBeforeUnmount(() => {
           @pointerdown.prevent
           @click="runAction(action)"
         >{{ action.icon }}</button>
+      </div>
+      <div class="tool-group">
+        <NoteTablePicker :disabled="!ready || readonly" @insert="insertTable" />
+      </div>
+      <div v-if="format?.inTable" class="tool-group" role="group" aria-label="表格选择">
+        <button type="button" :disabled="readonly" @pointerdown.prevent @click="selectTableAxis('row')">选中整行</button>
+        <button type="button" :disabled="readonly" @pointerdown.prevent @click="selectTableAxis('col')">选中整列</button>
       </div>
       <details ref="shortcuts" class="note-shortcuts" @keydown.esc.stop="shortcuts.open = false" @focusout="!shortcuts.contains($event.relatedTarget) && (shortcuts.open = false)">
         <summary title="Markdown 快捷键">快捷键</summary>
@@ -349,6 +376,13 @@ onBeforeUnmount(() => {
 }
 .note-paper :deep(.milkdown .image-edit .uploader) {
   display: none;
+}
+.note-paper :deep(.milkdown .milkdown-table-block .selectedCell::after) {
+  opacity: 1;
+}
+.note-paper :deep(.milkdown .milkdown-table-block .selectedCell) {
+  outline: 1px solid var(--crepe-color-primary);
+  outline-offset: -1px;
 }
 @media (max-width: 560px) {
   .note-tools { padding: 6px 8px; gap: 3px 4px; }
